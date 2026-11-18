@@ -119,10 +119,26 @@ public final class CameraTile extends FrameLayout {
         addView(surface, 0, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
     }
 
+    /** A retained grid picture is shown as live, or restored, only while it is still updating. */
+    static final long PREVIEW_FRESH_MS = 5_000;
+    private static boolean fresh(VideoProgress health, long now) {
+        return health != null && health.silentFor(now) < PREVIEW_FRESH_MS;
+    }
+    private boolean livePreview() {
+        return previewSession != null && fresh(previewProgress, SystemClock.elapsedRealtime());
+    }
+    private final Runnable previewWatch = this::watchPreview;
+    private void watchPreview() {
+        if (released || previewSession == null) return;
+        String next = livePreview() ? "Live" : player != null ? "Connecting…" : "Waiting to connect…";
+        if (!next.contentEquals(status.getText())) showStatus(next);
+        handler.postDelayed(previewWatch, 1_000);
+    }
+
     /** Reuse live grid video while one hardware main connects, without moving its native view. */
     boolean prepareMainFromGrid(String main, String grid) {
-        if (released || !nativeGrid || gridSession == null || !gridSession.supportsLivePreview() || !firstFrame || progress == null
-                || progress.silentFor(SystemClock.elapsedRealtime()) >= 5_000 || !grid.equals(requestedUri)
+        if (released || !nativeGrid || gridSession == null || !gridSession.supportsLivePreview() || !firstFrame
+                || !fresh(progress, SystemClock.elapsedRealtime()) || !grid.equals(requestedUri)
                 || main.equals(grid) || coordinator == null) return false;
         clearStallTimeout(); finishStartup();
         previewSession = gridSession; previewProgress = progress; gridSession = null;
@@ -131,11 +147,12 @@ public final class CameraTile extends FrameLayout {
         mainFormatRejected = false; attempts = stalledRecoveries = 0;
         ensureSurface();
         Log.i("FieldviewPlayer", diagnosticPrefix() + "event=preview_retained");
-        queueStart(); return true;
+        queueStart(); handler.removeCallbacks(previewWatch); handler.postDelayed(previewWatch, 1_000); return true;
     }
 
     private void releasePreview() {
         GridVideoSession old = previewSession; previewSession = null; previewProgress = null;
+        handler.removeCallbacks(previewWatch);
         if (old == null) return;
         Runnable complete = coordinator.beginRelease();
         Log.i("FieldviewPlayer", diagnosticPrefix() + "event=preview_release");
@@ -143,9 +160,11 @@ public final class CameraTile extends FrameLayout {
     }
 
     private boolean restorePreview() {
-        if (previewSession == null || previewProgress == null || previewProgress.stalled(SystemClock.elapsedRealtime())) return false;
+        // Use the promotion freshness rule, not the 20-second stall rule: a frozen picture is not restored as live.
+        if (previewSession == null || !fresh(previewProgress, SystemClock.elapsedRealtime())) return false;
         releasePrimaryPlayer();
         gridSession = previewSession; progress = previewProgress; previewSession = null; previewProgress = null;
+        handler.removeCallbacks(previewWatch);
         if (surface != null) { removeView(surface); surface = null; }
         nativeGrid = texture = true; firstFrame = true; mainStream = fallbackActive = false;
         requestedUri = activeUri = fallbackUri; fallbackUri = null;
@@ -255,7 +274,7 @@ public final class CameraTile extends FrameLayout {
     private void queueStart() {
         if (released) return;
         if (coordinator == null) { startPlayer(); return; }
-        showStatus(previewSession != null ? "Live" : "Waiting to connect…");
+        showStatus(livePreview() ? "Live" : "Waiting to connect…");
         startup = coordinator.enqueue(featured, ticket -> {
             if (released || startup != ticket) { ticket.finish(); return; }
             startPlayer();
@@ -278,7 +297,7 @@ public final class CameraTile extends FrameLayout {
         VideoProgress attemptProgress = new VideoProgress(SystemClock.elapsedRealtime());
         progress = attemptProgress;
         nextHealthLogAt = SystemClock.elapsedRealtime() + 30_000;
-        showStatus(previewSession != null ? "Live" : "Connecting…");
+        showStatus(livePreview() ? "Live" : "Connecting…");
         armStallTimeout();
         if (nativeGrid) {
             try { startNativeGrid(attemptProgress); }
@@ -344,7 +363,7 @@ public final class CameraTile extends FrameLayout {
                 @Override public void onPlaybackStateChanged(int state) {
                     if (released || player != attempt) return;
                     if (state == Player.STATE_READY && firstFrame) showStatus(liveStatus());
-                    else if (state == Player.STATE_BUFFERING) { showStatus(previewSession != null ? "Live" : "Buffering…"); armStallTimeout(); }
+                    else if (state == Player.STATE_BUFFERING) { showStatus(livePreview() ? "Live" : "Buffering…"); armStallTimeout(); }
                     else if (state == Player.STATE_ENDED) scheduleRetry("Camera stream ended");
                 }
             });

@@ -31,15 +31,23 @@ public class MqttBridgeTest {
         public Object get(long value, TimeUnit unit) { return null; }
     }
     static class Client extends MqttAsyncClient {
-        IMqttActionListener connect, subscribe; MqttCallback callback; boolean closed, connected;
+        IMqttActionListener connect, subscribe; MqttCallback callback; boolean closed, connected, connecting, sentDisconnect; int forced;
         Client() throws Exception { super("tcp://example.invalid:1883", UUID.randomUUID().toString(), new MemoryPersistence()); }
         @Override public void setCallback(MqttCallback callback) { this.callback = callback; }
-        @Override public IMqttToken connect(MqttConnectOptions options, Object context, IMqttActionListener listener) { connect = listener; return new MqttToken(); }
+        @Override public IMqttToken connect(MqttConnectOptions options, Object context, IMqttActionListener listener) { connect = listener; connecting = true; return new MqttToken(); }
         @Override public IMqttToken subscribe(String topic, int qos, Object context, IMqttActionListener listener) { subscribe = listener; return new MqttToken(); }
         @Override public boolean isConnected() { return connected; }
-        @Override public void disconnectForcibly(long quiesce, long timeout) { connected = false; }
-        @Override public void close(boolean force) { closed = true; }
-        void connectOk() { connected = true; connect.onSuccess(new MqttToken()); }
+        @Override public void disconnectForcibly(long quiesce, long timeout) { disconnectForcibly(quiesce, timeout, true); }
+        @Override public void disconnectForcibly(long quiesce, long timeout, boolean send) {
+            forced++; sentDisconnect |= send && connected; connecting = connected = false;
+        }
+        // Mirrors Paho 1.2.5 ClientComms.close(true): an active or in-progress connection must be stopped first.
+        @Override public void close(boolean force) throws MqttException {
+            if (connecting) throw new MqttException(MqttException.REASON_CODE_CONNECT_IN_PROGRESS);
+            if (connected) throw new MqttException(MqttException.REASON_CODE_CLIENT_CONNECTED);
+            closed = true;
+        }
+        void connectOk() { connecting = false; connected = true; connect.onSuccess(new MqttToken()); }
         void ack(int qos) { subscribe.onSuccess(new MqttToken() { @Override public int[] getGrantedQos() { return new int[]{qos}; } }); }
     }
     static class Fixture implements MqttBridge.Listener {
@@ -53,7 +61,8 @@ public class MqttBridgeTest {
         Fixture f = new Fixture(); try {
             Client first = f.clients.get(0); first.connectOk();
             assertFalse(f.statuses.contains("Home Assistant control connected"));
-            first.ack(128); assertTrue(first.closed); f.clock.advance(2000);
+            first.ack(128); assertTrue(first.closed); assertTrue("An established session is sent DISCONNECT", first.sentDisconnect);
+            f.clock.advance(2000);
             assertEquals(2, f.clients.size()); Client second = f.clients.get(1); second.connectOk(); second.ack(1);
             assertEquals("Home Assistant control connected", f.statuses.get(f.statuses.size() - 1));
         } finally { f.bridge.stop(); }
@@ -72,5 +81,39 @@ public class MqttBridgeTest {
             Client late = f.clients.get(2); f.bridge.stop(); int statuses = f.statuses.size(); late.connectOk();
             assertEquals(statuses, f.statuses.size()); assertTrue(late.closed);
         } finally { f.bridge.stop(); }
+    }
+    @Test public void clientsAbandonedWhileConnectingAreStoppedBeforeClose() {
+        Fixture f = new Fixture(); try {
+            Client stalled = f.clients.get(0); f.clock.advance(12000);
+            assertEquals(1, stalled.forced); assertFalse(stalled.sentDisconnect); assertTrue(stalled.closed);
+            f.clock.advance(2000); Client pending = f.clients.get(1); assertTrue(pending.connecting);
+            f.bridge.stop(); assertEquals(1, pending.forced); assertTrue(pending.closed);
+        } finally { f.bridge.stop(); }
+    }
+    /** Real Paho against a loopback listener that accepts CONNECT and never sends CONNACK. */
+    @Test(timeout = 30000) public void realClientAbandonedDuringConnectReleasesItsSocket() throws Exception {
+        try (java.net.ServerSocket server = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress())) {
+            server.setSoTimeout(10000);
+            ScheduledThreadPoolExecutor worker = new ScheduledThreadPoolExecutor(1);
+            worker.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+            MqttBridge bridge = new MqttBridge(worker, (broker, id) -> new MqttAsyncClient(broker, id, new MemoryPersistence()));
+            AppConfig config = new AppConfig(); config.broker = "tcp://127.0.0.1:" + server.getLocalPort();
+            List<String> statuses = Collections.synchronizedList(new ArrayList<>());
+            bridge.start(config, new MqttBridge.Listener() {
+                public void status(String value) { statuses.add(value); }
+                public void message(String payload, boolean retained) { }
+            });
+            try (java.net.Socket broker = server.accept()) {
+                broker.setSoTimeout(10000);
+                java.io.InputStream input = broker.getInputStream();
+                assertEquals("CONNECT packet", 0x10, input.read());
+                bridge.stop();
+                assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS));
+                byte[] buffer = new byte[256];
+                // A lingering client keeps this socket open and the read times out instead of reaching EOF.
+                try { while (input.read(buffer) >= 0) { } } catch (java.net.SocketException reset) { /* also closed */ }
+            } finally { bridge.stop(); }
+            assertFalse(statuses.contains("Home Assistant control connected"));
+        }
     }
 }

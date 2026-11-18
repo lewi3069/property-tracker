@@ -109,7 +109,12 @@ public final class MqttBridge {
     private void dispose() {
         MqttAsyncClient old = client; client = null;
         if (old == null) return;
-        try { if (old.isConnected()) old.disconnectForcibly(100, 300); } catch (Exception ignored) { }
+        // Paho 1.2.5 refuses close(true) while a connect is in progress (32110), and isConnected()
+        // is false then. A forced disconnect stops the network module in every state; only an
+        // established session is sent DISCONNECT.
+        boolean connected = false;
+        try { connected = old.isConnected(); } catch (Exception ignored) { }
+        try { old.disconnectForcibly(connected ? 100 : 0, 300, connected); } catch (Exception ignored) { }
         try { old.close(true); } catch (Exception ignored) { }
     }
     public synchronized void stop() {

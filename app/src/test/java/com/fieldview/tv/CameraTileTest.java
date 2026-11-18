@@ -118,6 +118,38 @@ public class CameraTileTest {
             assertTrue(tile.usesNativeGrid()); assertNull(field("surface").get(tile)); assertEquals(0, grid.closes);
         } finally { tile.release(); grid.finishClose(); c.pause().stop().destroy(); }
     }
+    @Test public void aFrozenPreviewIsNotLabelledLiveWhileTheMainIsPending() throws Exception {
+        ActivityController<Activity> c = Robolectric.buildActivity(Activity.class).setup(); LiveGrid grid = new LiveGrid(c.get());
+        CameraTile tile = warm(c.get(), grid);
+        try {
+            TextView status = (TextView) field("status").get(tile);
+            assertTrue(tile.prepareMainFromGrid(MAIN, GRID)); assertEquals("Live", status.getText().toString());
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(4)); assertEquals("Live", status.getText().toString());
+            // No preview frames for the promotion freshness window: the frozen picture is no longer called live.
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(2));
+            assertTrue(status.getText().toString().startsWith("Waiting to connect"));
+            // Relabelled only: closing it here would raise the retirement barrier ahead of the queued main.
+            assertSame(grid, field("previewSession").get(tile)); assertEquals(0, grid.closes);
+            ((VideoProgress) field("previewProgress").get(tile)).frame(SystemClock.elapsedRealtime());
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1)); assertEquals("Live", status.getText().toString());
+        } finally { tile.release(); grid.finishClose(); c.pause().stop().destroy(); }
+    }
+    @Test public void aFailedMainDoesNotRestoreAPreviewThatStoppedUpdating() throws Exception {
+        ActivityController<Activity> c = Robolectric.buildActivity(Activity.class).setup(); LiveGrid grid = new LiveGrid(c.get());
+        CameraTile tile = warm(c.get(), grid);
+        try {
+            int[] notified = {0}; tile.setMainUnavailableListener(() -> notified[0]++);
+            assertTrue(tile.prepareMainFromGrid(MAIN, GRID)); int[] releases = {0}; ExoPlayer main = fakePlayer(releases); field("player").set(tile, main);
+            // Silent past the 5-second promotion rule, well short of the 20-second stall rule.
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(6));
+            listener(tile, main, new VideoProgress(SystemClock.elapsedRealtime())).onPlayerError(
+                    new PlaybackException("test", null, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED));
+            assertEquals(1, releases[0]); assertEquals(1, notified[0]); assertEquals(1, grid.closes);
+            assertNull(field("previewSession").get(tile)); assertNull(field("gridSession").get(tile)); assertFalse(tile.usesNativeGrid());
+            assertTrue(field("fallbackActive").getBoolean(tile)); assertNotNull(field("retry").get(tile));
+            assertNotEquals("Live", ((TextView) field("status").get(tile)).getText().toString());
+        } finally { tile.release(); grid.finishClose(); c.pause().stop().destroy(); }
+    }
     private Tracks videoTracks(int width, int height, int support, boolean selected) {
         Format format = new Format.Builder().setSampleMimeType(MimeTypes.VIDEO_H265).setWidth(width).setHeight(height).build();
         return new Tracks(Collections.singletonList(new Tracks.Group(new TrackGroup("video", format), false, new int[]{support}, new boolean[]{selected})));
