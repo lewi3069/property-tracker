@@ -184,6 +184,24 @@ public class FloatingCameraServiceTest {
         } finally { controller.destroy(); }
     }
 
+    @Test public void savedAnimalPriorityLetsAnimalActivityReplaceAnOrdinaryFloatingOverride() {
+        ServiceController<TestService> controller = Robolectric.buildService(TestService.class).create();
+        try {
+            TestService service = controller.get(); service.config.animalPriority = true;
+            for (String id : new String[]{"two", "three"}) {
+                AppConfig.Camera camera = new AppConfig.Camera(); camera.id = id; camera.name = id; camera.host = "192.0.2.20"; camera.subPath = "/" + id;
+                service.config.cameras.add(camera);
+            }
+            service.onStartCommand(request(service, new int[]{-1}), 0, 1); CameraTile surface = service.view;
+            service.message("{\"type\":\"activity\",\"camera_id\":\"two\",\"event_id\":\"motion\",\"expires_at\":31000}");
+            assertEquals("rtsp://192.0.2.20:554/two", service.played);
+            service.message("{\"type\":\"activity\",\"camera_id\":\"three\",\"event_id\":\"animal\",\"expires_at\":31000,\"animal\":true}");
+            assertEquals("rtsp://192.0.2.20:554/three", service.played); assertSame(surface, service.view);
+            service.message("{\"type\":\"activity_end\",\"camera_id\":\"three\",\"event_id\":\"animal-off\",\"expires_at\":31000}");
+            assertEquals("rtsp://192.0.2.20:554/two", service.played); assertEquals(4, service.plays);
+        } finally { controller.destroy(); }
+    }
+
     @Test public void remoteSelectionChangesDefaultAndCloseCannotRestartTheWindow() {
         ServiceController<TestService> controller = Robolectric.buildService(TestService.class).create();
         try {

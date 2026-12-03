@@ -85,6 +85,7 @@ public class FloatingCameraService extends Service {
             if (selected == null) throw new IllegalStateException();
             stopControl(); closing = false; config = loaded;
             controller = new FloatingViewController(enabled, id);
+            controller.setAnimalPriority(config.animalPriority);
             router = new CommandRouter(controller::activity, (action, camera) -> {
                 if ("close".equals(action)) { close("home-assistant"); return true; }
                 if (!controller.selectDefault(camera)) return false;
@@ -169,6 +170,7 @@ public class FloatingCameraService extends Service {
         currentCamera = next;
         tile.setContentDescription("Floating camera " + selected.name);
         // CameraTile disposes the old decoder first and keeps its existing SurfaceView.
+        tile.configureStartup(StartupCoordinator.shared(), selected.id);
         playStream(tile, selected.streamUri(false));
         updateNotification();
         Log.i("FieldviewOverlay", "Floating selection: " + next + (next.equals(controller.defaultCamera()) ? " (default)" : " (activity)"));

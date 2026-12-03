@@ -30,7 +30,7 @@ Messages must be JSON, at most 8192 bytes, and **not retained**. Timestamps can 
 
 `activity_end` clears that camera immediately. It uses the same enabled-camera, unique-event, non-retained, and fresh-expiry checks as activity. Prefer this distinct type for compatibility: older APKs ignore it. Although 0.1.19 also accepts `"active":false` on an activity message, older versions interpret that message as ordinary motion.
 
-An already running floating session subscribes to the same command topic as the main viewer, with a separate MQTT client ID. The camera chosen with **Float** is its session default. Activity on another enabled camera temporarily replaces its video. While that camera still has motion, other detections wait; once it clears, the newest remaining active camera is shown, or the default if none remain. Motion on the default camera does not block another active camera. All switches use grid streams and reuse the existing floating window and SurfaceView, releasing the old player before opening the next.
+An already running floating session subscribes to the same command topic as the main viewer, with a separate MQTT client ID. The camera chosen with **Float** is its session default. Activity on another enabled camera temporarily replaces its video. While that camera still has motion, other detections wait; once it clears, the newest remaining active camera is shown, or the default if none remain. Motion on the default camera does not block another active camera. [Animal priority](#animal-priority) adds a higher rank on top of these rules. All switches use grid streams and reuse the existing floating window and SurfaceView, releasing the old player before opening the next.
 
 Send a fresh activity message every ten seconds while the sensor remains on, with expiry thirty seconds ahead. Send `activity_end` when it turns off. This keeps long activity alive, returns on clear, and falls back to the default within roughly thirty seconds if messages stop. Every refresh/clear needs a new event ID. If several sensors represent one camera, combine them into a single effective motion state in Home Assistant before publishing.
 
@@ -42,6 +42,26 @@ Home Assistant can select a new session default or close the active floating win
 ```
 
 Both require fresh expiry and a unique event ID. Select clears current motion overrides and changes the session default; it does not rewrite the saved camera catalog. Its expiry is a delivery deadline, not a duration for the new default. Later fresh motion can override it again. Android redelivery restores the chosen default after process loss, with the existing awake/permission/enabled-camera checks. These commands do not open a stopped floating service. Returning to Property Tracker, screen-off, task removal, or close ends the session and its MQTT listener. No boot/wake listener is added. Layout and horse-location messages are ignored by Float; floating-select/close messages are ignored by the main viewer.
+
+### Animal priority
+
+Activity messages can carry two optional JSON Booleans. Older APKs ignore both and treat the message as ordinary activity.
+
+```json
+{"type":"activity","camera_id":"barn","event_id":"unique-event-id","expires_at":"2026-11-02T15:30:30Z","animal":true,"prefer_animals":true}
+```
+
+- `animal` is a snapshot of whether animal detection is active on that camera now. A camera can also have ordinary motion, so publish one combined message per camera: keep sending activity while either sensor is on, with `animal` set from the animal sensor on every refresh. A refresh that omits `animal` or sends `false` downgrades only that camera to ordinary motion. The camera keeps its original motion start time and stays active. `activity_end` or `"active":false` clears the camera, including its animal state.
+- `prefer_animals` is Home Assistant's opt-in for this screen. It lasts only while the activity that carried it is fresh: until that message expires, a later refresh for the same camera omits it, or the camera is cleared. To keep it steady, send the same value on every activity message for the screen, for example from an `input_boolean`.
+
+A string, number or `null` in either field rejects the whole message, and its event ID is not consumed. Retained, duplicate, expired, unknown-camera and disabled-camera messages are rejected as before, and the flags of a rejected message have no effect.
+
+Animal priority applies when the **Animal priority** switch in this device's native **Home Assistant** settings is on, or when any fresh activity carries `"prefer_animals":true`. The switch is off by default and is saved per device with the encrypted settings. It does not change the topic, client ID or camera catalog. When animal priority applies:
+
+- **Auto** ranks cameras that report an animal above ordinary activity, newest animal detection first, followed by ordinary activity newest first. An animal replaces ordinary activity immediately, even if the ordinary activity arrived first or is still within its minimum dwell. Lower-ranked activity fills the remaining enlarged positions and the surrounding grid. Changes between cameras of equal rank keep the eight-second dwell, or the five- or ten-second hold of the 13-camera layout, as do downgrades when an animal clears. Phone layouts in either orientation and the 13-camera focus follow the same ranking. Activity still interrupts a horse-location view, and the 15-second quiet return, tile counts and single main stream rule are unchanged.
+- With **Auto: enlarge multiple active cameras**, animal cameras go first. The first slot is eligible for the main stream. A new animal displaces the lowest-ranked ordinary camera when every slot is full. Expansion and shrink retain their usual timing. Replacing an animal with another animal follows the normal hold.
+- In **Float**, an animal on another camera immediately replaces an ordinary override. While the shown camera still reports an animal, other animal detections wait. An animal on the session default returns the window to the default ahead of ordinary activity elsewhere. Another camera's animal still takes precedence over the default. When no animals remain, the rules above apply.
+- **Grid** and **Pin** remain manual overrides and ignore the ranking.
 
 ### Horse location
 
@@ -98,6 +118,13 @@ actions:
         } | to_json }}
 mode: queued
 max: 10
+```
+
+To report animals, also trigger on the animal sensor, treat the camera as active while either sensor is on, and add these keys to the payload dictionary:
+
+```yaml
+          "animal": is_state('binary_sensor.REPLACE_WITH_BARN_ANIMAL', 'on'),
+          "prefer_animals": is_state('input_boolean.REPLACE_WITH_ANIMAL_PRIORITY', 'on'),
 ```
 
 For horse tracking, normalize the tracker output to a camera zone in Home Assistant, then publish `location` commands on state changes and periodically while the location is still known. ESPresense node placement and outdoor zone reliability remain a separate field test.

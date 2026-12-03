@@ -25,10 +25,10 @@ public class WallStreamPlanTest {
             assertFalse(low.main(cameras.get(i))); assertTrue(low.nativeGrid(cameras.get(i)));
         }
     }
-    @Test public void panoramicPairsKeepOneMainWithSixOrEightStreamsAndFallback() {
+    @Test public void panoramicPairsKeepOneMainWithSixSevenOrEightStreamsAndFallback() {
         List<AppConfig.Camera> cameras = cameras(); List<String> ids = new ArrayList<>();
         for (AppConfig.Camera c : cameras) ids.add(c.id);
-        for (int count : new int[]{6,8}) {
+        for (int count : new int[]{6,7,8}) {
             ViewSelector.Selection s = new ViewSelector.Selection("activity",20,ids.subList(0,2),ids.subList(0,count),ViewSelector.AUTO,2);
             WallStreamPlan p = new WallStreamPlan(s,true,true,false,Collections.emptySet(),true);
             for (int i=0;i<count;i++) { assertEquals(i==0,p.main(cameras.get(i))); assertEquals(i!=0,p.nativeGrid(cameras.get(i))); }

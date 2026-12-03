@@ -13,6 +13,7 @@ import androidx.media3.common.Tracks;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.ExoPlaybackException;
+import androidx.media3.exoplayer.ExoTimeoutException;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo;
@@ -21,9 +22,12 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
@@ -60,11 +64,17 @@ public class CameraTileTest {
         field("firstFrame").setBoolean(tile, true); field("requestedUri").set(tile, GRID); field("activeUri").set(tile, GRID);
         return tile;
     }
+    @Test public void tvNeverTakesThePhonePinnedMainRoute() {
+        assertTrue(BuildConfig.TV_INTERFACE);
+        assertFalse(CameraTile.phoneNativeMain(BuildConfig.TV_INTERFACE, false, true, true, false, "rtsp://192.0.2.10:554/main"));
+    }
     @Test public void liveGridStaysAttachedUntilTheMainActuallyRendersAndIsReleasedOnce() throws Exception {
         ActivityController<Activity> c = Robolectric.buildActivity(Activity.class).setup(); LiveGrid grid = new LiveGrid(c.get());
         CameraTile tile = warm(c.get(), grid);
         try {
-            assertTrue(tile.prepareMainFromGrid(MAIN, GRID)); tile.playMainOrGrid(MAIN, GRID);
+            assertTrue(tile.prepareMainFromGrid(MAIN, GRID)); Object queued = field("startup").get(tile);
+            tile.playHardwareMainOrGrid(MAIN, GRID); assertSame("The center request reuses the prepared main", queued, field("startup").get(tile));
+            assertTrue(hardwarePolicy(tile)); assertTrue(field("hardwareMainRequest").getBoolean(tile));
             assertSame(tile, grid.view().getParent()); assertEquals(0, grid.closes); assertFalse(tile.usesNativeGrid());
             assertFalse(tile.usesTexture()); assertSame(grid, field("previewSession").get(tile));
             androidx.media3.ui.PlayerView surface = (androidx.media3.ui.PlayerView) field("surface").get(tile);
@@ -100,7 +110,7 @@ public class CameraTileTest {
             CameraTile tile = warm(c.get(), grid);
             try {
                 assertTrue(tile.prepareMainFromGrid(MAIN, GRID)); Object queued = field("startup").get(tile);
-                if (replace) tile.playMainOrGrid("rtsp://example.invalid/other-main", GRID); else tile.release();
+                if (replace) tile.playHardwareMainOrGrid("rtsp://example.invalid/other-main", GRID); else tile.release();
                 assertEquals(1, grid.closes); assertNull(field("previewSession").get(tile)); assertNull(grid.view().getParent());
                 assertNotSame(queued, field("startup").get(tile)); grid.finishClose();
                 tile.release(); assertEquals(1, grid.closes); assertNull(field("startup").get(tile));
@@ -159,7 +169,7 @@ public class CameraTileTest {
         CameraTile tile = new CameraTile(controller.get(), "Panorama");
         String oldModel = android.os.Build.MODEL, oldManufacturer = android.os.Build.MANUFACTURER; int oldSdk = android.os.Build.VERSION.SDK_INT;
         try {
-            tile.playMainOrGrid("rtsp://example.invalid/main", "rtsp://example.invalid/sub");
+            tile.playHardwareMainOrGrid("rtsp://example.invalid/main", "rtsp://example.invalid/sub");
             ExoPlayer player = fakePlayer(new int[]{0}); field("player").set(tile, player);
             Player.Listener events = listener(tile, player, new VideoProgress(SystemClock.elapsedRealtime()));
             org.robolectric.util.ReflectionHelpers.setStaticField(android.os.Build.class, "MODEL", "AFTKM");
@@ -197,7 +207,7 @@ public class CameraTileTest {
         ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).setup();
         CameraTile tile = new CameraTile(controller.get(), "Panorama");
         try {
-            tile.playMainOrGrid("rtsp://example.invalid/main", "rtsp://example.invalid/sub");
+            tile.playHardwareMainOrGrid("rtsp://example.invalid/main", "rtsp://example.invalid/sub");
             int[] releases = {0}; ExoPlayer first = fakePlayer(releases); field("player").set(tile, first);
             Player.Listener events = listener(tile, first, new VideoProgress(SystemClock.elapsedRealtime()));
             events.onTracksChanged(videoTracks(4608, 1728, C.FORMAT_EXCEEDS_CAPABILITIES, false));
@@ -205,7 +215,7 @@ public class CameraTileTest {
             assertEquals("rtsp://example.invalid/sub", field("activeUri").get(tile)); assertEquals(1, releases[0]);
             Method live = CameraTile.class.getDeclaredMethod("liveStatus"); live.setAccessible(true);
             assertEquals("Live", live.invoke(tile));
-            tile.playMainOrGrid("rtsp://example.invalid/other-main", "rtsp://example.invalid/sub");
+            tile.playHardwareMainOrGrid("rtsp://example.invalid/other-main", "rtsp://example.invalid/sub");
             ExoPlayer next = fakePlayer(releases); field("player").set(tile, next);
             events.onTracksChanged(videoTracks(4608, 1728, C.FORMAT_EXCEEDS_CAPABILITIES, false));
             assertSame(next, field("player").get(tile)); assertFalse(tile.mainFormatRejected()); assertNull(field("retry").get(tile));
@@ -220,26 +230,137 @@ public class CameraTileTest {
             assertSame(player, field("player").get(tile)); assertFalse(tile.mainFormatRejected()); assertNull(field("retry").get(tile));
         } finally { tile.release(); controller.pause().stop().destroy(); }
     }
+    @Test public void ordinaryMainKeepsTheStandardRendererAndADecoderErrorFallsBackOnceToItsSubstream() throws Exception {
+        ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).setup();
+        CameraTile tile = new CameraTile(controller.get(), "Floodlight");
+        try {
+            tile.configureStartup(queuedOnly(), "floodlight"); tile.playMainOrGrid(MAIN, GRID);
+            assertTrue(field("mainStream").getBoolean(tile)); assertEquals(MAIN, field("activeUri").get(tile));
+            assertEquals(GRID, field("fallbackUri").get(tile));
+            assertFalse("A fallback alone does not select the strict hardware policy", hardwarePolicy(tile));
+            int[] releases = {0}; ExoPlayer main = fakePlayer(releases); field("player").set(tile, main);
+            Player.Listener events = listener(tile, main, new VideoProgress(SystemClock.elapsedRealtime()));
+            // Ordinary track selection: the dense center's format rejection does not apply.
+            events.onTracksChanged(videoTracks(4608, 1728, C.FORMAT_EXCEEDS_CAPABILITIES, false));
+            assertSame(main, field("player").get(tile)); assertFalse(tile.mainFormatRejected()); assertNull(field("retry").get(tile));
+            events.onPlayerError(decoderFailure());
+            assertEquals(1, releases[0]); assertNull(field("player").get(tile));
+            assertEquals(GRID, field("activeUri").get(tile)); assertTrue(field("fallbackActive").getBoolean(tile));
+            assertFalse(field("mainStream").getBoolean(tile)); assertFalse(tile.mainFormatRejected()); assertFalse(hardwarePolicy(tile));
+            assertEquals("Main unavailable · switching to grid stream…", status(tile));
+            Object fallback = field("retry").get(tile); assertNotNull(fallback);
+            events.onPlayerError(decoderFailure()); // The retired main cannot schedule another attempt.
+            assertSame(fallback, field("retry").get(tile)); assertEquals(1, releases[0]);
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300));
+            assertNull(field("retry").get(tile)); assertNotNull("The substream is queued", field("startup").get(tile));
+            // The same request keeps the fallback, including after every substream attempt has stopped.
+            tile.playMainOrGrid(MAIN, GRID); assertEquals(GRID, field("activeUri").get(tile));
+            Method dispose = CameraTile.class.getDeclaredMethod("disposePlayer"); dispose.setAccessible(true); dispose.invoke(tile);
+            tile.playMainOrGrid(MAIN, GRID);
+            assertEquals(GRID, field("activeUri").get(tile)); assertFalse(field("mainStream").getBoolean(tile));
+            // A failing substream keeps the normal retry rules and never returns to the main.
+            ExoPlayer sub = fakePlayer(releases); field("player").set(tile, sub);
+            listener(tile, sub, new VideoProgress(SystemClock.elapsedRealtime())).onPlayerError(decoderFailure());
+            assertEquals(2, releases[0]); assertEquals(GRID, field("activeUri").get(tile));
+            assertTrue(status(tile), status(tile).startsWith("Video decoder unavailable") && status(tile).endsWith("retry in 10 s"));
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(11));
+            assertNull(field("retry").get(tile)); assertNotNull(field("startup").get(tile));
+            assertEquals(GRID, field("activeUri").get(tile)); assertFalse(field("mainStream").getBoolean(tile));
+            // A switch ends the fallback, so opening the main again retries it; so does a release.
+            tile.play(GRID, false); assertFalse(field("fallbackActive").getBoolean(tile));
+            tile.playMainOrGrid(MAIN, GRID);
+            assertTrue(field("mainStream").getBoolean(tile)); assertEquals(MAIN, field("activeUri").get(tile));
+            Method retry = CameraTile.class.getDeclaredMethod("scheduleRetry", String.class); retry.setAccessible(true);
+            retry.invoke(tile, "Camera stream unavailable"); assertEquals(GRID, field("activeUri").get(tile));
+            tile.release(); tile.playMainOrGrid(MAIN, GRID);
+            assertTrue(field("mainStream").getBoolean(tile)); assertEquals(MAIN, field("activeUri").get(tile));
+            assertFalse(field("fallbackActive").getBoolean(tile));
+            String logs = org.robolectric.shadows.ShadowLog.getLogsForTag("FieldviewPlayer").toString();
+            assertTrue(logs, logs.contains("event=fallback code=MAIN_STREAM_UNAVAILABLE reason=Video decoder unavailable"));
+            assertFalse(logs.contains("rtsp://"));
+        } finally { tile.release(); controller.pause().stop().destroy(); }
+    }
+    @Test public void switchingOrReleasingCancelsAPendingOrdinaryFallback() throws Exception {
+        for (boolean release : new boolean[]{false, true}) {
+            ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).setup();
+            CameraTile tile = new CameraTile(controller.get(), "Floodlight");
+            try {
+                tile.configureStartup(queuedOnly(), "floodlight"); tile.playMainOrGrid(MAIN, GRID);
+                ExoPlayer main = fakePlayer(new int[]{0}); field("player").set(tile, main);
+                listener(tile, main, new VideoProgress(SystemClock.elapsedRealtime())).onPlayerError(decoderFailure());
+                assertNotNull(field("retry").get(tile)); assertTrue(field("fallbackActive").getBoolean(tile));
+                String other = "rtsp://example.invalid/other-sub";
+                if (release) tile.release(); else tile.play(other, false);
+                assertNull(field("retry").get(tile)); assertFalse(field("fallbackActive").getBoolean(tile));
+                Object current = field("startup").get(tile);
+                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1));
+                assertSame("The cancelled fallback never starts", current, field("startup").get(tile));
+                assertEquals(release ? null : other, field("activeUri").get(tile));
+                tile.playMainOrGrid(MAIN, GRID);
+                assertTrue(field("mainStream").getBoolean(tile)); assertEquals(MAIN, field("activeUri").get(tile));
+            } finally { tile.release(); controller.pause().stop().destroy(); }
+        }
+    }
+    @Test public void identicalMainAndSubstreamUrisPlayTheSubstreamWithoutAFallback() throws Exception {
+        ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).setup();
+        CameraTile tile = new CameraTile(controller.get(), "Single stream");
+        try {
+            tile.configureStartup(queuedOnly(), "single");
+            for (boolean center : new boolean[]{false, true}) {
+                if (center) tile.playHardwareMainOrGrid(GRID, GRID); else tile.playMainOrGrid(GRID, GRID);
+                assertFalse(field("mainStream").getBoolean(tile)); assertNull(field("fallbackUri").get(tile));
+                assertEquals(GRID, field("activeUri").get(tile));
+                assertFalse(field("hardwareMainRequest").getBoolean(tile)); assertFalse(hardwarePolicy(tile));
+                ExoPlayer player = fakePlayer(new int[]{0}); field("player").set(tile, player);
+                listener(tile, player, new VideoProgress(SystemClock.elapsedRealtime())).onPlayerError(decoderFailure());
+                assertFalse(field("fallbackActive").getBoolean(tile)); assertEquals(GRID, field("activeUri").get(tile));
+                assertTrue(status(tile), status(tile).contains("retry in"));
+                tile.release();
+            }
+            assertFalse(org.robolectric.shadows.ShadowLog.getLogsForTag("FieldviewPlayer").toString().contains("event=fallback"));
+        } finally { tile.release(); controller.pause().stop().destroy(); }
+    }
+    @Test public void strictHardwarePolicyFollowsTheCenterRequestRatherThanItsFallback() throws Exception {
+        ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).setup();
+        CameraTile tile = new CameraTile(controller.get(), "Center");
+        try {
+            tile.configureStartup(queuedOnly(), "center"); int[] releases = {0};
+            tile.playHardwareMainOrGrid(MAIN, GRID); assertTrue(hardwarePolicy(tile));
+            field("player").set(tile, fakePlayer(releases));
+            tile.playHardwareMainOrGrid(MAIN, GRID); assertEquals("The same center request is reused", 0, releases[0]);
+            // The same camera opened as an ordinary main is a new request: its main restarts with the standard policy.
+            tile.playMainOrGrid(MAIN, GRID); assertEquals(1, releases[0]); assertFalse(hardwarePolicy(tile));
+            assertTrue(field("mainStream").getBoolean(tile)); assertEquals(GRID, field("fallbackUri").get(tile));
+            field("player").set(tile, fakePlayer(releases));
+            tile.playHardwareMainOrGrid(MAIN, GRID); assertEquals(2, releases[0]); assertTrue(hardwarePolicy(tile));
+            // The center's own fallback substream never runs under the hardware policy.
+            ExoPlayer center = fakePlayer(releases); field("player").set(tile, center);
+            listener(tile, center, new VideoProgress(SystemClock.elapsedRealtime())).onPlayerError(decoderFailure());
+            assertEquals(GRID, field("activeUri").get(tile)); assertTrue(field("fallbackActive").getBoolean(tile));
+            assertFalse(hardwarePolicy(tile)); assertTrue(field("hardwareMainRequest").getBoolean(tile));
+        } finally { tile.release(); controller.pause().stop().destroy(); }
+    }
     @Test public void failedCenterFallsBackOnceAndRerenderDoesNotRetryMain() throws Exception {
         ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).setup();
         CameraTile tile = new CameraTile(controller.get(), "Center", false, true, false);
         try {
             String main = "rtsp://viewer:example-secret@example.invalid/main", sub = "rtsp://example.invalid/sub";
-            tile.playMainOrGrid(main, sub); // Still queued: no network needed.
+            tile.playHardwareMainOrGrid(main, sub); // Still queued: no network needed.
             Method retry = CameraTile.class.getDeclaredMethod("scheduleRetry", String.class); retry.setAccessible(true);
             retry.invoke(tile, "Video decoder unavailable");
             assertEquals(sub, field("activeUri").get(tile)); assertFalse(field("mainStream").getBoolean(tile));
             Object queued = field("retry").get(tile);
-            tile.playMainOrGrid(main, sub); assertSame(queued, field("retry").get(tile));
+            tile.playHardwareMainOrGrid(main, sub); assertSame(queued, field("retry").get(tile));
             Method dispose = CameraTile.class.getDeclaredMethod("disposePlayer"); dispose.setAccessible(true); dispose.invoke(tile);
-            tile.playMainOrGrid(main, sub); // Also latched if all substream retries have stopped.
+            tile.playHardwareMainOrGrid(main, sub); // Also latched if all substream retries have stopped.
             assertEquals(sub, field("activeUri").get(tile)); assertFalse(field("mainStream").getBoolean(tile));
-            tile.playMainOrGrid("rtsp://example.invalid/other-main", sub);
+            tile.playHardwareMainOrGrid("rtsp://example.invalid/other-main", sub);
             assertTrue(field("mainStream").getBoolean(tile));
             String logs = org.robolectric.shadows.ShadowLog.getLogsForTag("FieldviewPlayer").toString();
             assertFalse(logs.contains("example-secret")); assertFalse(logs.contains("rtsp://"));
             tile.release(); assertNull(field("requestedUri").get(tile)); assertNull(field("fallbackUri").get(tile));
-            tile.playMainOrGrid(main, sub); assertTrue(field("mainStream").getBoolean(tile));
+            assertFalse(field("hardwareMainRequest").getBoolean(tile));
+            tile.playHardwareMainOrGrid(main, sub); assertTrue(field("mainStream").getBoolean(tile));
         } finally { tile.release(); controller.pause().stop().destroy(); }
     }
     @Test public void denseCenterHardwarePolicyExcludesSoftwareWithoutMutatingCodecCache() throws Exception {
@@ -345,6 +466,22 @@ public class CameraTileTest {
     }
     private Field field(String name) throws Exception {
         Field field = CameraTile.class.getDeclaredField(name); field.setAccessible(true); return field;
+    }
+    /** Admission never runs, so a queued attempt opens no player or network connection. */
+    private static StartupCoordinator queuedOnly() {
+        return new StartupCoordinator(new StartupCoordinator.Scheduler() {
+            public void post(Runnable task, long delay) { }
+            public void remove(Runnable task) { }
+        }, 2, 20000);
+    }
+    /** Whether the next Media3 attempt uses the strict hardware-main renderer, decoders and track admission. */
+    private static boolean hardwarePolicy(CameraTile tile) throws Exception {
+        Method method = CameraTile.class.getDeclaredMethod("tvHardwareMain"); method.setAccessible(true);
+        return (boolean) method.invoke(tile);
+    }
+    private String status(CameraTile tile) throws Exception { return ((TextView) field("status").get(tile)).getText().toString(); }
+    private static PlaybackException decoderFailure() {
+        return new PlaybackException("test", null, PlaybackException.ERROR_CODE_DECODER_INIT_FAILED);
     }
     private ExoPlayer fakePlayer(int[] releases) {
         return (ExoPlayer) Proxy.newProxyInstance(ExoPlayer.class.getClassLoader(), new Class<?>[]{ExoPlayer.class}, (proxy, method, args) -> {
@@ -467,6 +604,171 @@ public class CameraTileTest {
             assertNull(field("retry").get(tile)); assertNull(field("stalled").get(tile));
             assertTrue(((TextView) field("status").get(tile)).getText().toString().contains("reopen camera"));
             shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMinutes(2)); assertEquals(3, releases[0]);
+        } finally { tile.release(); controller.pause().stop().destroy(); }
+    }
+
+    /** Application-thread admission whose retirement timers run as the test idles the main looper. */
+    private static StartupCoordinator mainThread(int limit) {
+        android.os.Handler handler = new android.os.Handler(Looper.getMainLooper());
+        return new StartupCoordinator(new StartupCoordinator.Scheduler() {
+            public void post(Runnable task, long delay) { handler.postDelayed(task, delay); }
+            public void remove(Runnable task) { handler.removeCallbacks(task); }
+        }, limit, 20_000);
+    }
+    private String key(CameraTile tile) throws Exception { return (String) field("startupKey").get(tile); }
+    private static void hold(CountDownLatch latch) {
+        try { latch.await(30, TimeUnit.SECONDS); } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+    }
+    /** Joins on the test thread only; production confirms the exit from the application thread without waiting. */
+    private static void awaitExit(PlaybackWorker worker) throws Exception {
+        Field field = PlaybackWorker.class.getDeclaredField("thread"); field.setAccessible(true);
+        Thread thread = (Thread) field.get(worker); thread.join(5_000);
+        assertFalse("The owned playback thread exits", thread.isAlive());
+    }
+    /** As startPlayer leaves a Media3 attempt, with Media3's release still running on the owned thread. */
+    private PlaybackWorker attachBlockedAttempt(CameraTile tile, int[] releases, boolean hardwareMain, CountDownLatch teardown) throws Exception {
+        PlaybackWorker worker = PlaybackWorker.start(new TimedSocketFactory(1_000)); assertNotNull(worker);
+        new android.os.Handler(worker.looper()).post(() -> hold(teardown));
+        field("player").set(tile, fakePlayer(releases)); field("playerWorker").set(tile, worker);
+        field("workerHardwareMain").setBoolean(tile, hardwareMain);
+        return worker;
+    }
+    @Test public void aReleasedMedia3AttemptFreesItsSlotButHoldsItsCameraUntilTheOwnedThreadExits() throws Exception {
+        ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).setup();
+        CameraTile tile = new CameraTile(controller.get(), "Camera A");
+        CountDownLatch teardown = new CountDownLatch(1);
+        try {
+            StartupCoordinator c = mainThread(1); tile.configureStartup(c, "camera-a");
+            StartupCoordinator.Ticket attempt = c.enqueue(key(tile), false, false, t -> { }, () -> fail("The retired attempt's deadline survived"));
+            shadowOf(Looper.getMainLooper()).idle(); field("startup").set(tile, attempt);
+            int[] releases = {0}; PlaybackWorker worker = attachBlockedAttempt(tile, releases, false, teardown);
+            tile.release();
+            assertEquals(1, releases[0]); assertNull(field("playerWorker").get(tile)); assertNull(field("startup").get(tile));
+            // A tile recreated for the same camera shares its admission identity; another camera does not.
+            CameraTile recreated = new CameraTile(controller.get(), "Camera A"), other = new CameraTile(controller.get(), "Camera B");
+            recreated.configureStartup(c, "camera-a"); other.configureStartup(c, "camera-b");
+            assertEquals(key(tile), key(recreated)); assertNotEquals(key(tile), key(other));
+            List<String> starts = new ArrayList<>();
+            c.enqueue(key(recreated), false, true, t -> starts.add("same camera"), () -> { });
+            StartupCoordinator.Ticket otherStart = c.enqueue(key(other), false, false, t -> starts.add("other camera"), () -> { });
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500));
+            assertEquals("The freed slot admits another camera at once", List.of("other camera"), starts);
+            teardown.countDown(); awaitExit(worker); otherStart.finish();
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1));
+            assertEquals(List.of("other camera", "same camera"), starts);
+            String logs = org.robolectric.shadows.ShadowLog.getLogsForTag("FieldviewPlayer").toString();
+            assertFalse("A healthy teardown keeps its sockets", logs.contains("SOCKETS_CANCELLED"));
+        } finally { teardown.countDown(); tile.release(); controller.pause().stop().destroy(); }
+    }
+    @Test public void aRetiringHardwareMainHoldsTheNextCenterButNotGridStarts() throws Exception {
+        ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).setup();
+        CameraTile tile = new CameraTile(controller.get(), "Old center");
+        CountDownLatch teardown = new CountDownLatch(1);
+        try {
+            StartupCoordinator c = mainThread(2); tile.configureStartup(c, "camera-a");
+            int[] releases = {0}; PlaybackWorker worker = attachBlockedAttempt(tile, releases, true, teardown);
+            tile.release(); assertEquals(1, releases[0]);
+            CameraTile center = new CameraTile(controller.get(), "New center"), grid = new CameraTile(controller.get(), "Grid");
+            center.configureStartup(c, "camera-b"); grid.configureStartup(c, "camera-c");
+            List<String> starts = new ArrayList<>();
+            c.enqueue(key(center), true, true, t -> starts.add("next center"), () -> { });
+            c.enqueue(key(grid), false, false, t -> starts.add("grid"), () -> { });
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500));
+            assertEquals("Never two hardware mains, across a camera change", List.of("grid"), starts);
+            teardown.countDown(); awaitExit(worker);
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1));
+            assertEquals(List.of("grid", "next center"), starts);
+        } finally { teardown.countDown(); tile.release(); controller.pause().stop().destroy(); }
+    }
+    @Test public void aWorkerWithoutAPlayerIsRetiredWhenTheAttemptFailsBeforeAssignment() throws Exception {
+        ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).setup();
+        CameraTile tile = new CameraTile(controller.get(), "Camera A");
+        try {
+            StartupCoordinator c = mainThread(2); tile.configureStartup(c, "camera-a");
+            // startPlayer owns the worker before building the player; a build failure leaves no player.
+            PlaybackWorker worker = PlaybackWorker.start(new TimedSocketFactory(1_000)); assertNotNull(worker);
+            field("playerWorker").set(tile, worker);
+            Method retry = CameraTile.class.getDeclaredMethod("scheduleRetry", String.class); retry.setAccessible(true);
+            retry.invoke(tile, "Stream unavailable · check resolution / camera settings");
+            assertNull(field("playerWorker").get(tile)); assertNull(field("player").get(tile)); assertNotNull(field("retry").get(tile));
+            List<String> starts = new ArrayList<>();
+            c.enqueue(key(tile), false, false, t -> starts.add("same camera"), () -> { });
+            shadowOf(Looper.getMainLooper()).idle(); assertTrue("Held until the exit is confirmed", starts.isEmpty());
+            awaitExit(worker);
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100));
+            assertEquals(List.of("same camera"), starts);
+        } finally { tile.release(); controller.pause().stop().destroy(); }
+    }
+    @Test public void rebindingAFloatingTileRetiresUnderTheOldCameraIdentity() throws Exception {
+        ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).setup();
+        CameraTile tile = new CameraTile(controller.get(), "Camera A", true);
+        CountDownLatch teardown = new CountDownLatch(1);
+        try {
+            StartupCoordinator coordinator = mainThread(2);
+            tile.configureStartup(coordinator, "camera-a");
+            String oldKey = key(tile);
+            tile.play(GRID, false);
+            int[] releases = {0};
+            PlaybackWorker worker = attachBlockedAttempt(tile, releases, false, teardown);
+            tile.configureStartup(coordinator, "camera-b");
+            assertEquals(1, releases[0]);
+            List<String> starts = new ArrayList<>();
+            coordinator.enqueue(oldKey, false, true, t -> starts.add("old camera"), () -> { });
+            coordinator.enqueue(key(tile), false, false, t -> starts.add("new camera"), () -> { });
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100));
+            assertEquals(List.of("new camera"), starts);
+            teardown.countDown();
+            awaitExit(worker);
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200));
+            assertEquals(List.of("new camera", "old camera"), starts);
+        } finally { teardown.countDown(); tile.release(); controller.pause().stop().destroy(); }
+    }
+    @Test public void playbackThreadExhaustionRetriesWithTheDecoderShortageBackoff() throws Exception {
+        ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).setup();
+        CameraTile tile = new CameraTile(controller.get(), "Camera A");
+        try {
+            tile.configureStartup(queuedOnly(), "camera-a"); tile.play(GRID, false);
+            Method retry = CameraTile.class.getDeclaredMethod("scheduleRetry", String.class); retry.setAccessible(true);
+            retry.invoke(tile, CameraTile.PLAYER_UNAVAILABLE);
+            assertTrue(status(tile), status(tile).startsWith(CameraTile.PLAYER_UNAVAILABLE) && status(tile).endsWith("retry in 10 s"));
+        } finally { tile.release(); controller.pause().stop().destroy(); }
+    }
+    @Test public void threadExhaustionAlsoDelaysTheMainToGridFallback() throws Exception {
+        ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).setup();
+        CameraTile tile = new CameraTile(controller.get(), "Camera A");
+        try {
+            tile.configureStartup(queuedOnly(), "camera-a");
+            tile.playHardwareMainOrGrid("rtsp://192.0.2.10/main", GRID);
+            Method retry = CameraTile.class.getDeclaredMethod("scheduleRetry", String.class);
+            retry.setAccessible(true);
+            retry.invoke(tile, CameraTile.PLAYER_UNAVAILABLE);
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(9_999));
+            assertNotNull(field("retry").get(tile));
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(1));
+            assertNull(field("retry").get(tile));
+        } finally { tile.release(); controller.pause().stop().destroy(); }
+    }
+    @Test public void staleMedia3TimeoutsAreRecordedWithFixedCodesAndNeverRetried() throws Exception {
+        ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).setup();
+        CameraTile tile = new CameraTile(controller.get(), "Camera A");
+        try {
+            tile.configureStartup(queuedOnly(), "camera-a"); tile.play(GRID, false);
+            ExoPlayer retired = fakePlayer(new int[]{0});
+            Player.Listener events = listener(tile, retired, new VideoProgress(SystemClock.elapsedRealtime()));
+            events.onPlayerError(ExoPlaybackException.createForUnexpected(
+                    new ExoTimeoutException(ExoTimeoutException.TIMEOUT_OPERATION_RELEASE), PlaybackException.ERROR_CODE_TIMEOUT));
+            events.onPlayerError(ExoPlaybackException.createForUnexpected(
+                    new ExoTimeoutException(ExoTimeoutException.TIMEOUT_OPERATION_DETACH_SURFACE), PlaybackException.ERROR_CODE_TIMEOUT));
+            events.onPlayerError(decoderFailure());
+            assertNull(field("retry").get(tile)); assertNull(field("player").get(tile));
+            List<String> retirements = new ArrayList<>();
+            for (org.robolectric.shadows.ShadowLog.LogItem item : org.robolectric.shadows.ShadowLog.getLogsForTag("FieldviewPlayer")) {
+                assertNull("No exception text in diagnostics", item.throwable);
+                if (item.msg.contains("event=media3_retire")) retirements.add(item.msg.substring(item.msg.indexOf("event=")));
+            }
+            assertEquals(List.of("event=media3_retire code=RELEASE_TIMEOUT", "event=media3_retire code=DETACH_SURFACE_TIMEOUT"), retirements);
+            assertEquals("TIMEOUT", CameraTile.staleTimeoutCode(new PlaybackException("test", null, PlaybackException.ERROR_CODE_TIMEOUT)));
+            assertNull(CameraTile.staleTimeoutCode(decoderFailure()));
         } finally { tile.release(); controller.pause().stop().destroy(); }
     }
 }

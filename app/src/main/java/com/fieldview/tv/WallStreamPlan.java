@@ -2,6 +2,7 @@ package com.fieldview.tv;
 
 /** One hardware main stream in a dense wall; its neighbours remain native substreams. */
 final class WallStreamPlan {
+    private static final int MAX_FEATURED_MAIN_STREAMS = 2;
     private final ViewSelector.Selection selection;
     private final boolean nativeGrid, useMain;
     private final String center;
@@ -23,7 +24,7 @@ final class WallStreamPlan {
         // The 13-tile geometry puts the first visible camera in the center, even in Grid/overview.
         int slots = selection.motionLayoutSlots;
         int count = selection.visible.size();
-        int expected = slots == 1 ? (count == 5 || count == 11 ? count : 8) : slots == 2 ? (count == 6 || count == 8 ? count : 10) : slots == 3 ? 7 : slots == 4 ? 4 : 0;
+        int expected = slots == 1 ? (count == 5 || count == 11 ? count : 8) : slots == 2 ? (count >= 6 && count <= 8 ? count : 10) : slots == 3 ? 7 : slots == 4 ? 4 : 0;
         boolean motionEight = motionLayoutEight && expected > 0 && selection.visible.size() == expected
                 && ViewSelector.AUTO.equals(selection.mode) && "activity".equals(selection.reason);
         center = nativeGrid && useMain && ((highResolutionCenter && selection.visible.size() == 13) || motionEight)
@@ -36,6 +37,10 @@ final class WallStreamPlan {
     boolean mainUnavailable(AppConfig.Camera camera) { return camera.id.equals(center) && unavailable.contains(camera.id); }
     boolean nativeGrid(AppConfig.Camera camera) { return nativeGrid && !highResolutionCenter(camera); }
     boolean main(AppConfig.Camera camera) {
-        return highResolutionCenter(camera) || (!nativeGrid && useMain && selection.featured.contains(camera.id));
+        if (highResolutionCenter(camera)) return true;
+        if (nativeGrid || !useMain) return false;
+        int priority = selection.featured.indexOf(camera.id);
+        // Portrait Auto may feature three cameras. Keep the existing main-stream budget.
+        return priority >= 0 && priority < MAX_FEATURED_MAIN_STREAMS;
     }
 }

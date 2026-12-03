@@ -1,6 +1,7 @@
 package com.fieldview.tv;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 
@@ -16,6 +17,11 @@ final class MultiMotionLayout {
     void reset() { slots = pending = 0; featured.clear(); selectedAt.clear(); }
 
     State update(long now, List<String> active, List<String> initial) {
+        return update(now, active, initial, Collections.emptyList());
+    }
+
+    /** {@code active} is ranked; {@code top} holds its higher-rank (animal-priority) cameras, if any. */
+    State update(long now, List<String> active, List<String> initial, Collection<String> top) {
         int desired = Math.min(4, Math.max(1, active.size()));
         if (slots == 0) {
             slots = pending = desired; pendingSince = now;
@@ -38,12 +44,41 @@ final class MultiMotionLayout {
         }
         List<String> wanted = active.subList(0, Math.min(slots, active.size()));
         List<String> missing = new ArrayList<>(wanted); missing.removeAll(featured);
+        // Give higher-rank cameras any open slots, then displace the lowest-ranked cameras as needed.
+        // Replacements within a rank keep the normal dwell.
+        int waiting = featured.size() - slots; // Minus the open slots that can still be filled below.
+        for (String id : missing) if (top.contains(id)) waiting++;
+        while (waiting > 0) {
+            int slot = -1, lowest = -1;
+            for (int i = 0; i < featured.size(); i++) {
+                String id = featured.get(i);
+                if (wanted.contains(id) || top.contains(id)) continue;
+                int rank = active.indexOf(id);
+                if (rank < 0) rank = Integer.MAX_VALUE;
+                if (rank > lowest) { lowest = rank; slot = i; }
+            }
+            if (slot < 0) break;
+            String next = null;
+            for (String id : missing) if (top.contains(id)) { next = id; break; }
+            featured.set(slot, next); selectedAt.set(slot, now); missing.remove(next); waiting--;
+        }
         for (int i = 0; i < featured.size() && !missing.isEmpty(); i++) {
             if (!wanted.contains(featured.get(i)) && now >= selectedAt.get(i) && now - selectedAt.get(i) >= (fastMotion ? 5_000 : 10_000)) {
                 featured.set(i, missing.remove(0)); selectedAt.set(i, now);
             }
         }
         for (String id : missing) if (featured.size() < slots) add(id, now);
+        // The first slot gets the main stream. Keep higher-rank cameras ahead of ordinary activity
+        // and carry each camera's dwell clock with it when its position changes.
+        int nextTopSlot = 0;
+        for (int i = 0; i < featured.size(); i++) {
+            if (!top.contains(featured.get(i))) continue;
+            if (i != nextTopSlot) {
+                featured.add(nextTopSlot, featured.remove(i));
+                selectedAt.add(nextTopSlot, selectedAt.remove(i));
+            }
+            nextTopSlot++;
+        }
         return state();
     }
 

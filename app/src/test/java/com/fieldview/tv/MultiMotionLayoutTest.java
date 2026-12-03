@@ -165,6 +165,53 @@ public class MultiMotionLayoutTest {
         s.setMotionLayoutEight(true); s.setCapacity(9); assertEquals(9, s.snapshot(20002).visible.size());
         assertEquals(0, s.snapshot(20002).motionLayoutSlots);
     }
+    @Test public void animalTakesAnEnlargedSlotAtOnceWhileOrdinaryReplacementsKeepTheirDwell() {
+        ViewSelector s = selector(); s.setAnimalPriority(true);
+        for (int i = 9; i <= 12; i++) s.activity("camera-" + i, 0, 100000);
+        assertShape(s, 0, 4, 4); List<String> before = s.snapshot(0).featured;
+        s.activity("camera-8", 1000, 101000, true, false);
+        List<String> after = s.snapshot(1000).featured; assertShape(s, 1000, 4, 4);
+        List<String> expected = new java.util.ArrayList<>(before);
+        expected.remove("camera-9");
+        expected.add(0, "camera-8");
+        assertEquals(expected, after);
+        s.activity("camera-7", 2000, 102000); // Lower-ranked activity waits for a slot's normal minimum hold.
+        assertFalse(s.snapshot(9999).featured.contains("camera-7"));
+        assertTrue(s.snapshot(10000).featured.containsAll(Arrays.asList("camera-7", "camera-8")));
+    }
+    @Test public void animalTakesTheSingleEnlargedSlotThenOrdinaryActivityFillsTheExpansion() {
+        ViewSelector s = selector(); s.setAnimalPriority(true);
+        s.activity("camera-12", 0, 100000); assertShape(s, 0, 1, 8);
+        s.activity("camera-11", 1000, 101000, true, false); assertShape(s, 1000, 1, 8);
+        assertEquals(Collections.singletonList("camera-11"), s.snapshot(1000).featured);
+        assertEquals(Arrays.asList("camera-11", "camera-12"), s.snapshot(1000).visible.subList(0, 2));
+        assertShape(s, 2999, 1, 8); assertShape(s, 3000, 2, 10);
+        assertEquals(Arrays.asList("camera-11", "camera-12"), s.snapshot(3000).featured);
+        s.clearActivity("camera-11", 4000); s.clearActivity("camera-12", 4000);
+        assertShape(s, 18999, 2, 10); assertEquals(13, s.snapshot(19000).visible.size());
+    }
+    @Test public void animalBreaksTheSingleFocusHoldWhileEqualRankAnimalsWaitAndQuietReturnIsKept() {
+        ViewSelector s = selector(); s.setMultiMotionLayout(false); s.setFastMotion(true); s.setAnimalPriority(true);
+        s.activity("camera-12", 0, 100000); s.snapshot(0);
+        s.activity("camera-11", 1000, 101000, true, false);
+        assertEquals(Collections.singletonList("camera-11"), s.snapshot(1000).featured);
+        s.activity("camera-10", 2000, 102000, true, false);
+        assertEquals(Arrays.asList("camera-11", "camera-10", "camera-12"), s.snapshot(5999).visible.subList(0, 3));
+        assertEquals(Arrays.asList("camera-10", "camera-11", "camera-12"), s.snapshot(6000).visible.subList(0, 3));
+        for (int i = 10; i <= 12; i++) s.clearActivity("camera-" + i, 7000);
+        assertShape(s, 21999, 1, 8); assertEquals(13, s.snapshot(22000).visible.size());
+    }
+    @Test public void higherRankDisplacesOnlyLowerRankSlotsAndEqualRankStillWaitsForTheDwell() {
+        MultiMotionLayout m = new MultiMotionLayout(); List<String> none = Collections.emptyList();
+        assertEquals(Arrays.asList("a", "b", "c", "d"), m.update(0, Arrays.asList("a", "b", "c", "d"), none).featured);
+        assertEquals(Arrays.asList("e", "a", "b", "c"), m.update(1, Arrays.asList("e", "a", "b", "c", "d"), none, Arrays.asList("e")).featured);
+        // The highest-ranked ordinary camera remains in the layout behind the animal cameras.
+        assertEquals(Arrays.asList("e", "g", "h", "a"), m.update(2, Arrays.asList("h", "g", "e", "a", "b", "c"), none, Arrays.asList("h", "g", "e")).featured);
+        assertEquals(Arrays.asList("e", "g", "h", "i"), m.update(3, Arrays.asList("i", "h", "g", "e", "a"), none, Arrays.asList("i", "h", "g", "e")).featured);
+        List<String> animals = Arrays.asList("j", "i", "h", "g", "e");
+        assertEquals(Arrays.asList("e", "g", "h", "i"), m.update(10000, animals, none, animals).featured);
+        assertEquals(Arrays.asList("j", "g", "h", "i"), m.update(10001, animals, none, animals).featured);
+    }
     private void assertShape(ViewSelector s, long now, int slots, int count) {
         ViewSelector.Selection state = s.snapshot(now);
         assertEquals(slots, state.motionLayoutSlots); assertEquals(count, state.visible.size());

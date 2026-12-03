@@ -165,6 +165,78 @@ public class ViewSelectorTest {
         assertFalse(new ViewSelector(Collections.emptyList(), Collections.emptyMap(), 1).stepPinnedCamera(1));
     }
 
+    @Test public void animalPriorityOutranksEarlierOrdinaryActivityAndLowerRanksFillTheOpenSlot() {
+        ViewSelector selector = make(4); selector.setAnimalPriority(true);
+        selector.activity("yard", 0, 60_000); selector.activity("gate", 1_000, 61_000);
+        assertEquals(Arrays.asList("gate", "yard"), selector.snapshot(1_000).featured);
+        selector.activity("barn", 2_000, 62_000, true, false);
+        assertEquals(Arrays.asList("barn", "gate"), selector.snapshot(2_000).featured);
+        assertEquals(Arrays.asList("barn", "gate", "yard", "pasture"), selector.snapshot(2_000).visible);
+        selector.activity("pasture", 3_000, 63_000, true, false);
+        assertEquals(Arrays.asList("pasture", "barn"), selector.snapshot(3_000).featured);
+        selector.activity("yard", 20_000, 64_000); // An ordinary refresh after the dwell still ranks below both animals.
+        assertEquals(Arrays.asList("pasture", "barn"), selector.snapshot(20_000).featured);
+    }
+    @Test public void enablingAnimalPriorityReordersAnExistingSelectionImmediately() {
+        ViewSelector selector = make(2);
+        selector.activity("barn", 0, 60_000, true, false);
+        selector.activity("yard", 1_000, 61_000);
+        assertEquals(Arrays.asList("yard", "barn"), selector.snapshot(1_000).featured);
+        selector.setAnimalPriority(true);
+        assertEquals(Arrays.asList("barn", "yard"), selector.snapshot(1_001).featured);
+    }
+    @Test public void equalRankAnimalsKeepTheDwellAndAnimalHeartbeatsKeepTheirStart() {
+        ViewSelector selector = make(1); selector.setAnimalPriority(true);
+        selector.activity("barn", 0, 30_000, true, false);
+        assertEquals(Collections.singletonList("barn"), selector.snapshot(0).featured);
+        selector.activity("pasture", 1_000, 31_000, true, false);
+        assertEquals(Collections.singletonList("barn"), selector.snapshot(7_999).featured);
+        assertEquals(Collections.singletonList("pasture"), selector.snapshot(8_000).featured);
+        selector.activity("barn", 9_000, 39_000, true, false);
+        assertEquals(Collections.singletonList("pasture"), selector.snapshot(20_000).featured);
+    }
+    @Test public void clearedAnimalDowngradesOnlyThatCameraAndKeepsItsMotionStart() {
+        ViewSelector selector = make(1); selector.setAnimalPriority(true);
+        selector.activity("barn", 0, 60_000); selector.activity("yard", 1_000, 61_000);
+        assertEquals(Collections.singletonList("yard"), selector.snapshot(1_000).featured);
+        selector.activity("barn", 10_000, 60_000, true, false);
+        assertEquals(Collections.singletonList("barn"), selector.snapshot(10_000).featured);
+        // Barn's ordinary motion continues from 0 ms, so it is older than yard and yields after the dwell.
+        selector.activity("barn", 12_000, 60_000);
+        assertEquals(Collections.singletonList("barn"), selector.snapshot(17_999).featured);
+        assertEquals(Collections.singletonList("yard"), selector.snapshot(18_000).featured);
+        selector.clearActivity("yard", 19_000);
+        assertEquals(Collections.singletonList("barn"), selector.snapshot(19_000).featured);
+    }
+    @Test public void homeAssistantOptInExpiresOrClearsWithTheActivityThatCarriedIt() {
+        ViewSelector selector = make(1);
+        selector.activity("yard", 0, 60_000); selector.snapshot(0);
+        selector.activity("barn", 1_000, 11_000, true, true);
+        assertEquals(Collections.singletonList("barn"), selector.snapshot(1_000).featured);
+        assertEquals(Collections.singletonList("yard"), selector.snapshot(11_000).featured);
+        selector.activity("pasture", 12_000, 40_000, true, false); // No fresh opt-in remains.
+        assertEquals(Collections.singletonList("yard"), selector.snapshot(12_000).featured);
+        selector.activity("barn", 13_000, 40_000, true, true);
+        assertEquals(Collections.singletonList("barn"), selector.snapshot(13_000).featured);
+        selector.clearActivity("barn", 14_000);
+        assertEquals(Collections.singletonList("pasture"), selector.snapshot(14_000).featured);
+    }
+    @Test public void animalPriorityLeavesGridPinDisabledCamerasAndLocationRulesInPlace() {
+        ViewSelector selector = make(2); selector.setAnimalPriority(true);
+        assertFalse(selector.activity("missing", 0, 30_000, true, true));
+        selector.location("horse-1", "pasture", 0, 0);
+        assertEquals(Collections.singletonList("pasture"), selector.snapshot(5_000).featured);
+        selector.activity("yard", 5_001, 35_001); selector.activity("gate", 5_002, 35_002, true, false);
+        assertEquals(Arrays.asList("gate", "yard"), selector.snapshot(5_002).featured);
+        selector.setMode(ViewSelector.GRID, null); assertEquals(Arrays.asList("barn", "yard"), selector.snapshot(5_003).visible);
+        selector.setMode(ViewSelector.PIN, "barn"); assertEquals(Collections.singletonList("barn"), selector.snapshot(5_004).visible);
+        selector.setMode(ViewSelector.AUTO, null); assertEquals(Arrays.asList("gate", "yard"), selector.snapshot(5_005).featured);
+        selector.reconfigure(Arrays.asList("barn", "yard", "pasture"), Collections.singletonMap("pasture", Collections.singletonList("pasture")));
+        assertEquals(Collections.singletonList("yard"), selector.snapshot(5_006).featured);
+        selector.clearActivity("yard", 5_007);
+        assertEquals(Collections.singletonList("pasture"), selector.snapshot(5_007).featured);
+    }
+
     @Test public void browsingStaysPinnedUntilReturningToAuto() {
         ViewSelector selector = make(2);
         selector.setMode(ViewSelector.PIN, "barn");
@@ -173,5 +245,71 @@ public class ViewSelectorTest {
         assertEquals(Collections.singletonList("yard"), selector.snapshot(1).visible);
         selector.setMode(ViewSelector.AUTO, null);
         assertEquals(Collections.singletonList("gate"), selector.snapshot(2).featured);
+    }
+
+    // Phone portrait Auto: a fixed 2 or 3 feeds, driven through the validated MQTT router.
+    private static String activity(String camera, String event, long expires, boolean active) {
+        return "{\"type\":\"" + (active ? "activity" : "activity_end") + "\",\"camera_id\":\"" + camera
+                + "\",\"event_id\":\"" + event + "\",\"expires_at\":" + expires + "}";
+    }
+    private ViewSelector portrait(int count, int cap) {
+        ViewSelector selector = new ViewSelector(Arrays.asList("barn", "yard", "pasture", "gate", "shed"), Collections.emptyMap(), 4, cap);
+        selector.setDefaultCamera("pasture"); selector.setPortraitAuto(count); return selector;
+    }
+    @Test public void portraitAutoShowsUpToThreeActiveFeedsAndReturnsToIdleWhenTheyClearOrExpire() {
+        ViewSelector s = portrait(3, 9);
+        CommandRouter router = new CommandRouter(s, (count, until) -> s.setCapacity(count));
+        assertEquals(Arrays.asList("pasture", "barn", "yard"), s.snapshot(0).visible);
+        assertTrue(router.accept(activity("gate", "a", 31_000, true), false, 1_000));
+        assertEquals(Arrays.asList("gate", "pasture", "barn"), s.snapshot(1_000).visible);
+        assertTrue(router.accept(activity("shed", "b", 32_000, true), false, 2_000));
+        assertEquals(Collections.singletonList("gate"), s.snapshot(2_000).featured); // The existing 8 s dwell still applies.
+        assertTrue(router.accept("{\"type\":\"layout\",\"max_visible\":9,\"expires_at\":47000}", false, 2_001));
+        assertEquals("Layout overrides don't restart the portrait hold", Collections.singletonList("gate"), s.snapshot(2_001).featured);
+        assertEquals(Arrays.asList("shed", "gate", "pasture"), s.snapshot(9_000).visible);
+        assertTrue(router.accept(activity("barn", "c", 40_000, true), false, 9_500));
+        assertTrue(router.accept(activity("yard", "d", 41_000, true), false, 10_000));
+        assertEquals("The three most recent of four active cameras", Arrays.asList("yard", "barn", "shed"), s.snapshot(17_000).visible);
+        assertEquals(3, s.snapshot(17_000).featured.size());
+        assertTrue(router.accept("{\"type\":\"layout\",\"max_visible\":9,\"expires_at\":47000}", false, 17_000));
+        assertEquals("A layout override cannot raise portrait Auto", Arrays.asList("yard", "barn", "shed"), s.snapshot(17_000).visible);
+        for (String camera : new String[]{"yard", "barn", "shed", "gate"})
+            assertTrue(router.accept(activity(camera, "end-" + camera, 48_000, false), false, 18_000));
+        ViewSelector.Selection idle = s.snapshot(18_000);
+        assertEquals("overview", idle.reason); assertTrue(idle.featured.isEmpty());
+        assertEquals(Arrays.asList("pasture", "barn", "yard"), idle.visible);
+        assertTrue(router.accept(activity("gate", "e", 50_000, true), false, 20_000));
+        assertEquals(Arrays.asList("gate", "pasture", "barn"), s.snapshot(20_000).visible);
+        assertEquals(Arrays.asList("pasture", "barn", "yard"), s.snapshot(50_000).visible);
+    }
+    @Test public void portraitAutoShowsTheAnimalFirstWithinItsThreeCameraLimit() {
+        ViewSelector selector = portrait(3, 9);
+        selector.setAnimalPriority(true);
+        selector.activity("shed", 1_000, 31_000);
+        selector.activity("gate", 2_000, 32_000);
+        selector.activity("yard", 3_000, 33_000);
+        assertEquals(Arrays.asList("yard", "gate", "shed"), selector.snapshot(3_000).visible);
+        selector.activity("barn", 4_000, 34_000, true, false);
+        assertEquals(Arrays.asList("barn", "yard", "gate"), selector.snapshot(4_000).visible);
+        assertEquals(Arrays.asList("barn", "yard", "gate"), selector.snapshot(4_000).featured);
+    }
+    @Test public void portraitAutoHonorsTheDeviceCapAndLeavesGridPinAndTheLegacyLayoutUnchanged() {
+        ViewSelector two = portrait(2, 9);
+        for (String camera : new String[]{"gate", "shed", "barn"}) two.activity(camera, 1_000, 31_000);
+        assertEquals(Arrays.asList("barn", "gate"), two.snapshot(1_000).visible);
+        two.setCapacity(9); assertEquals(Arrays.asList("barn", "gate"), two.snapshot(1_000).visible);
+        assertEquals(Arrays.asList("pasture", "barn"), portrait(3, 2).snapshot(0).visible);
+        ViewSelector missingDefault = portrait(3, 9); missingDefault.setDefaultCamera("missing");
+        assertEquals(Arrays.asList("barn", "yard", "pasture"), missingDefault.snapshot(0).visible);
+        ViewSelector grid = portrait(3, 9); grid.setMode(ViewSelector.GRID, null);
+        assertEquals(Arrays.asList("barn", "yard", "pasture", "gate"), grid.snapshot(0).visible);
+        grid.setMode(ViewSelector.PIN, "shed"); assertEquals(Collections.singletonList("shed"), grid.snapshot(0).visible);
+        // Disabled policy (TV, phone landscape, or an invalid count): the saved count and two featured cameras.
+        ViewSelector legacy = portrait(4, 9); assertEquals(0, legacy.portraitAuto());
+        assertEquals(Arrays.asList("barn", "yard", "pasture", "gate"), legacy.snapshot(0).visible);
+        for (String camera : new String[]{"gate", "shed", "barn"}) legacy.activity(camera, 1_000, 31_000);
+        assertEquals(Arrays.asList("barn", "gate"), legacy.snapshot(1_000).featured);
+        assertEquals(Arrays.asList("barn", "gate", "yard", "pasture"), legacy.snapshot(1_000).visible);
+        two.setPortraitAuto(0); assertEquals(5, two.snapshot(1_000).visible.size()); // Saved/overridden capacity again.
     }
 }

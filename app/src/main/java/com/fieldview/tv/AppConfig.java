@@ -4,6 +4,8 @@ import android.net.Uri;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -19,6 +21,8 @@ public final class AppConfig {
     public boolean motionLayoutEight;
     public boolean multiMotionLayout;
     public boolean fastMotion = true;
+    /** Per-device Home Assistant option: animal activity outranks ordinary activity in Auto and Float. */
+    public boolean animalPriority;
     public String spotlightCamera = "";
     public String site = BuildConfig.TV_INTERFACE ? "wrenhaven" : "home", display = BuildConfig.TV_INTERFACE ? "tv" : "phone", broker = "", brokerUser = "", brokerPassword = "";
     public String clientId = "fieldview-" + UUID.randomUUID().toString();
@@ -31,6 +35,7 @@ public final class AppConfig {
         draft.username = source.username; draft.password = source.password;
         draft.zone = source.zone; draft.subPath = source.subPath; draft.mainPath = source.mainPath;
         draft.enabled = source.enabled;
+        // The TV-quality relay is not copied: a new camera must never show the source camera's relayed picture.
         String baseId = source.id.isEmpty() ? "camera" : source.id;
         for (int number = 1; ; number++) {
             String suffix = number == 1 ? "-copy" : "-copy-" + number;
@@ -71,6 +76,7 @@ public final class AppConfig {
                 .put("denseGrid", denseGrid).put("highResolutionCenter", highResolutionCenter).put("motionLayoutEight", motionLayoutEight).put("spotlightCamera", spotlightCamera)
                 .put("multiMotionLayout", multiMotionLayout)
                 .put("fastMotion", fastMotion)
+                .put("animalPriority", animalPriority)
                 .put("site", site).put("display", display).put("broker", broker).put("brokerUser", brokerUser)
                 .put("brokerPassword", brokerPassword).put("clientId", clientId);
     }
@@ -80,6 +86,7 @@ public final class AppConfig {
         config.textureGrid = object.optBoolean("textureGrid", false);
         config.denseGrid = object.optBoolean("denseGrid", false);
         config.fastMotion = object.optBoolean("fastMotion", true);
+        config.animalPriority = object.optBoolean("animalPriority", false);
         config.highResolutionCenter = object.optBoolean("highResolutionCenter", false);
         config.motionLayoutEight = object.optBoolean("motionLayoutEight", false);
         config.multiMotionLayout = object.optBoolean("multiMotionLayout", false);
@@ -103,8 +110,19 @@ public final class AppConfig {
         public String id = "", name = "", zone = "", host = "", username = "", password = "";
         public int port = 554;
         public String subPath = "/Preview_01_sub", mainPath = "/Preview_01_main";
+        /**
+         * Optional full RTSP URL, such as a local relay, for this camera's TV main stream; empty uses mainPath.
+         * It is saved encrypted with the camera. The phone, grid streams and Float never use it.
+         */
+        public String tvQualityUri = "";
 
+        /**
+         * The main or grid stream URL. On TV a valid {@link #tvQualityUri} is the main stream, so stream planning,
+         * warm handovers, fallback and the center cooldown all use one effective URL. Its fallback stays the substream.
+         * A missing or malformed override uses the camera's own main path.
+         */
         public String streamUri(boolean main) {
+            if (main && BuildConfig.TV_INTERFACE && validTvQualityUri(tvQualityUri)) return tvQualityUri;
             String path = main && !mainPath.isEmpty() ? mainPath : subPath;
             if (!path.startsWith("/")) path = "/" + path;
             String authority = host + ":" + port;
@@ -112,9 +130,31 @@ public final class AppConfig {
             return Uri.parse("rtsp://" + host + ":" + port + path).buildUpon().encodedAuthority(authority).build().toString();
         }
 
+        /**
+         * An rtsp:// URL with a host, an optional port from 1 to 65535 and no fragment. Credentials must be
+         * percent-encoded; a query is allowed. Callers report only a generic error, never the value.
+         */
+        static boolean validTvQualityUri(String value) {
+            if (value == null || value.isEmpty() || value.indexOf('#') >= 0) return false;
+            try {
+                URI uri = new URI(value);
+                String host = uri.getHost(), authority = uri.getRawAuthority();
+                if (!"rtsp".equals(uri.getScheme()) || host == null || host.isEmpty() || authority == null || uri.getRawFragment() != null) return false;
+                // The written port must be exactly the parsed one: no empty, signed or zero-padded ports.
+                String hostPort = authority.substring(authority.lastIndexOf('@') + 1);
+                int port = uri.getPort();
+                return port == -1 ? !hostPort.endsWith(":") : port >= 1 && port <= 65535 && hostPort.endsWith(":" + port);
+            } catch (URISyntaxException | RuntimeException error) {
+                return false;
+            }
+        }
+
         JSONObject toJson() throws JSONException {
-            return new JSONObject().put("id", id).put("name", name).put("enabled", enabled).put("zone", zone).put("host", host)
+            JSONObject object = new JSONObject().put("id", id).put("name", name).put("enabled", enabled).put("zone", zone).put("host", host)
                     .put("username", username).put("password", password).put("port", port).put("subPath", subPath).put("mainPath", mainPath);
+            // Optional: cameras without a TV-quality URL keep their existing saved form.
+            if (tvQualityUri != null && !tvQualityUri.isEmpty()) object.put("tvQualityUri", tvQualityUri);
+            return object;
         }
         static Camera fromJson(JSONObject object) throws JSONException {
             Camera camera = new Camera();
@@ -124,6 +164,9 @@ public final class AppConfig {
             camera.username = object.optString("username", ""); camera.password = object.optString("password", "");
             camera.port = object.optInt("port", 554); camera.subPath = object.getString("subPath");
             camera.mainPath = object.optString("mainPath", "");
+            // Older settings have no override; a non-text value is ignored rather than played.
+            Object relay = object.opt("tvQualityUri");
+            camera.tvQualityUri = relay instanceof String ? (String) relay : "";
             return camera;
         }
     }

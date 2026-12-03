@@ -23,6 +23,9 @@ public final class ViewSelector {
     private boolean motionLayoutEight;
     private boolean fastMotion;
     public void setFastMotion(boolean value) { fastMotion = value; multiLayout.setFastMotion(value); }
+    private boolean animalPriority;
+    /** Per-device opt-in. Fresh activity carrying prefer_animals also enables it while that activity lasts. */
+    public void setAnimalPriority(boolean value) { animalPriority = value; }
     private final Map<String, Double> videoAspects = new HashMap<>();
     public void setVideoAspect(String id, double aspect) {
         if (aspect > 0 && aspect < 100) videoAspects.put(id, aspect); else videoAspects.remove(id);
@@ -53,6 +56,8 @@ public final class ViewSelector {
     public void setCapacity(int count) {
         if (count < 1 || count > 13) throw new IllegalArgumentException("Camera count must be 1–13");
         capacity = Math.min(count, maxCapacity);
+        // A legacy layout override cannot change portrait Auto or reset its camera hold.
+        if (portraitAuto > 0 && AUTO.equals(mode)) return;
         current = null;
         multiLayout.reset();
     }
@@ -60,6 +65,17 @@ public final class ViewSelector {
     public void setDefaultCamera(String id) { defaultCamera = id; }
     public void setMotionLayoutEight(boolean value) { motionLayoutEight = value; }
     public void setMultiMotionLayout(boolean value) { if (multiMotionLayout != value) multiLayout.reset(); multiMotionLayout = value; }
+    private int portraitAuto;
+    /**
+     * Phone portrait Auto shows exactly 2 or 3 feeds within the device cap, up to that many active at once,
+     * then the default camera and saved order. Layout overrides do not change it. Any other value restores the saved layout.
+     */
+    public void setPortraitAuto(int count) {
+        int next = count == 2 || count == 3 ? count : 0;
+        if (portraitAuto == next) return;
+        portraitAuto = next; current = null; multiLayout.reset();
+    }
+    public int portraitAuto() { return portraitAuto; }
 
     /** Keep activity/location and a valid manual selection when the catalog is edited. */
     public void reconfigure(List<String> ids, Map<String, List<String>> mapping) {
@@ -94,11 +110,17 @@ public final class ViewSelector {
         return setMode(PIN, cameras.get(next));
     }
 
-    public boolean activity(String id, long now, long expiresAt) {
+    public boolean activity(String id, long now, long expiresAt) { return activity(id, now, expiresAt, false, false); }
+
+    /** {@code animal} is this camera's current animal state; a refresh without it downgrades only this camera. */
+    public boolean activity(String id, long now, long expiresAt, boolean animal, boolean preferAnimals) {
         if (!cameras.contains(id) || expiresAt <= now || expiresAt - now > 120_000) return false;
         Motion previous = motions.get(id);
+        boolean continuing = previous != null && previous.expiresAt > now;
         // Heartbeats extend a detection, rather than making publishing order the motion priority.
-        motions.put(id, new Motion(previous != null && previous.expiresAt > now ? previous.triggeredAt : now, expiresAt));
+        long triggeredAt = continuing ? previous.triggeredAt : now;
+        long animalSince = !animal ? Long.MIN_VALUE : continuing && previous.animal ? previous.animalSince : now;
+        motions.put(id, new Motion(triggeredAt, expiresAt, animal, animalSince, preferAnimals));
         return true;
     }
 
@@ -128,8 +150,16 @@ public final class ViewSelector {
             return true;
         });
         horses.entrySet().removeIf(entry -> now - entry.getValue().updatedAt >= 60_000);
+        boolean preferAnimals = animalPriority;
+        for (Motion motion : motions.values()) preferAnimals |= motion.preferAnimals;
+        final boolean animals = preferAnimals;
         List<String> motionIds = new ArrayList<>(motions.keySet());
-        motionIds.sort(Comparator.<String>comparingLong(id -> motions.get(id).triggeredAt).reversed().thenComparing(id -> id));
+        // With animal priority, animal detections form a higher rank; each rank keeps newest-first order.
+        motionIds.sort(Comparator.<String>comparingInt(id -> animals && motions.get(id).animal ? 0 : 1)
+                .thenComparing(Comparator.<String>comparingLong(id -> motions.get(id).rankedSince(animals)).reversed())
+                .thenComparing(id -> id));
+        List<String> topIds = new ArrayList<>();
+        if (animals) for (String id : motionIds) if (motions.get(id).animal) topIds.add(id);
         List<String> horseIds = new ArrayList<>(horses.keySet());
         Collections.sort(horseIds);
         LinkedHashSet<String> presence = new LinkedHashSet<>();
@@ -141,38 +171,45 @@ public final class ViewSelector {
         String reason;
         int priority;
         List<String> featured = new ArrayList<>();
-        int featuredLimit = capacity == 13 ? 1 : Math.min(2, capacity);
+        boolean portrait = portraitAuto > 0 && AUTO.equals(mode);
+        int limit = portrait ? Math.min(portraitAuto, maxCapacity) : capacity;
+        int featuredLimit = portrait ? limit : capacity == 13 ? 1 : Math.min(2, capacity);
         if (PIN.equals(mode)) { reason = PIN; priority = 100; featured.add(pinned); }
         else if (GRID.equals(mode)) { reason = GRID; priority = 100; }
-        else if (!motionIds.isEmpty()) { reason = "activity"; priority = 20; featured.addAll(motionIds.subList(0, Math.min(featuredLimit, motionIds.size()))); }
+        else if (!motionIds.isEmpty()) {
+            reason = "activity"; featured.addAll(motionIds.subList(0, Math.min(featuredLimit, motionIds.size())));
+            priority = activityPriority(featured, animals);
+        }
         else if (!presenceIds.isEmpty()) { reason = "location"; priority = 10; featured.addAll(presenceIds.subList(0, Math.min(featuredLimit, presenceIds.size()))); }
         else { reason = "overview"; priority = 0; }
 
         boolean same = current != null && current.reason.equals(reason) && current.featured.equals(featured);
         List<String> eligible = current != null && current.reason.equals("activity") ? motionIds : presenceIds;
-        boolean adaptive = motionLayoutEight && capacity == 13 && cameras.size() >= 13 && AUTO.equals(mode);
+        boolean adaptive = !portrait && motionLayoutEight && capacity == 13 && cameras.size() >= 13 && AUTO.equals(mode);
         boolean activitySelected = current != null && "activity".equals(current.reason);
+        // Rank what is shown by its live state, so a held camera whose animal cleared cannot block a new animal.
+        int currentPriority = current == null ? Integer.MIN_VALUE : activitySelected ? activityPriority(current.featured, animals) : current.priority;
         // Keep the first detection immediate, but avoid cycling main decoders on
         // short motion/off bursts. Other layouts and explicit Grid/Pin stay immediate.
         boolean calmHold = adaptive && activitySelected && (motionIds.isEmpty()
                 ? within(now, lastMotionEndedAt, MOTION_QUIET_MS)
-                : within(now, changedAt, fastMotion ? 5_000 : MOTION_CAMERA_DWELL_MS));
+                : priority <= currentPriority && within(now, changedAt, fastMotion ? 5_000 : MOTION_CAMERA_DWELL_MS));
         boolean hold = calmHold || ((!adaptive || !activitySelected) && current != null && !current.featured.isEmpty() && eligible.containsAll(current.featured)
-                && priority <= current.priority && within(now, changedAt, 8_000));
+                && priority <= currentPriority && within(now, changedAt, 8_000));
         if (!same && !hold) { current = new Selection(reason, priority, featured, Collections.emptyList(), mode); changedAt = now; }
         boolean motionEight = adaptive && "activity".equals(current.reason);
         int motionSlots = motionEight ? 1 : 0;
         List<String> selected = current.featured;
         if (motionEight && multiMotionLayout) {
-            MultiMotionLayout.State layout = multiLayout.update(now, motionIds, current.featured);
+            MultiMotionLayout.State layout = multiLayout.update(now, motionIds, current.featured, topIds);
             motionSlots = layout.slots; selected = layout.featured;
         } else multiLayout.reset();
         LinkedHashSet<String> ordered = new LinkedHashSet<>(selected);
         if (motionEight) ordered.addAll(motionIds);
-        if (!PIN.equals(mode) && capacity == 13 && cameras.contains(defaultCamera)) ordered.add(defaultCamera);
+        if (!PIN.equals(mode) && (portrait || capacity == 13) && cameras.contains(defaultCamera)) ordered.add(defaultCamera);
         if (!PIN.equals(mode)) ordered.addAll(cameras);
         List<String> visible = new ArrayList<>(ordered);
-        int visibleLimit = motionSlots == 4 ? 4 : motionSlots == 3 ? 7 : motionSlots == 2 ? 10 : motionEight ? 8 : capacity;
+        int visibleLimit = motionSlots == 4 ? 4 : motionSlots == 3 ? 7 : motionSlots == 2 ? 10 : motionEight ? 8 : limit;
         if (motionSlots == 1 && !selected.isEmpty()) {
             String focus = selected.get(0);
             if (panoramic(focus)) visibleLimit = 5;
@@ -182,8 +219,21 @@ public final class ViewSelector {
             int wide = (panoramic(selected.get(0)) ? 1 : 0) + (panoramic(selected.get(1)) ? 1 : 0);
             visibleLimit = wide == 2 ? 6 : wide == 1 ? 8 : 10;
         }
+        String extraPreview = motionSlots == 2 && visibleLimit == 6 && visible.size() > 6 ? visible.get(6) : null;
         if (visible.size() > visibleLimit) visible = new ArrayList<>(visible.subList(0, visibleLimit));
-        return new Selection(current.reason, current.priority, selected, visible, mode, motionSlots);
+        int shownPriority = "activity".equals(current.reason) ? activityPriority(selected, animals) : current.priority;
+        return new Selection(current.reason, shownPriority, selected, visible, mode, motionSlots, extraPreview);
+    }
+
+    /** With animal priority, every leading animal camera raises the rank above ordinary activity. */
+    private int activityPriority(List<String> ids, boolean animals) {
+        int priority = 20;
+        if (animals) for (String id : ids) {
+            Motion motion = motions.get(id);
+            if (motion == null || !motion.animal) break;
+            priority++;
+        }
+        return priority;
     }
 
     private static boolean within(long now, long since, long duration) {
@@ -191,8 +241,13 @@ public final class ViewSelector {
     }
 
     private static final class Motion {
-        final long triggeredAt, expiresAt;
-        Motion(long triggeredAt, long expiresAt) { this.triggeredAt = triggeredAt; this.expiresAt = expiresAt; }
+        final long triggeredAt, expiresAt, animalSince;
+        final boolean animal, preferAnimals;
+        Motion(long triggeredAt, long expiresAt, boolean animal, long animalSince, boolean preferAnimals) {
+            this.triggeredAt = triggeredAt; this.expiresAt = expiresAt;
+            this.animal = animal; this.animalSince = animalSince; this.preferAnimals = preferAnimals;
+        }
+        long rankedSince(boolean animals) { return animals && animal ? animalSince : triggeredAt; }
     }
     private static final class Horse {
         final String zone;
@@ -205,6 +260,7 @@ public final class ViewSelector {
         public final boolean motionLayoutEight;
         public final int motionLayoutSlots;
         public final List<String> featured, visible;
+        final String extraPreview;
         Selection(String reason, int priority, List<String> featured, List<String> visible, String mode) {
             this(reason, priority, featured, visible, mode, false);
         }
@@ -212,11 +268,21 @@ public final class ViewSelector {
             this(reason, priority, featured, visible, mode, motionLayoutEight ? 1 : 0);
         }
         Selection(String reason, int priority, List<String> featured, List<String> visible, String mode, int motionLayoutSlots) {
+            this(reason, priority, featured, visible, mode, motionLayoutSlots, null);
+        }
+        private Selection(String reason, int priority, List<String> featured, List<String> visible, String mode,
+                          int motionLayoutSlots, String extraPreview) {
             this.reason = reason; this.priority = priority; this.mode = mode;
             this.motionLayoutSlots = motionLayoutSlots;
             this.motionLayoutEight = motionLayoutSlots == 1;
             this.featured = Collections.unmodifiableList(new ArrayList<>(featured));
             this.visible = Collections.unmodifiableList(new ArrayList<>(visible));
+            this.extraPreview = extraPreview;
+        }
+        Selection withExtraPreview() {
+            List<String> expanded = new ArrayList<>(visible);
+            expanded.add(extraPreview);
+            return new Selection(reason, priority, featured, expanded, mode, motionLayoutSlots);
         }
     }
 }
